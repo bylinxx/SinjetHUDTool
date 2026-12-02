@@ -9,8 +9,8 @@ enum TransferSpeedMode: String, CaseIterable, Identifiable {
 
     var subtitle: String {
         switch self {
-        case .safe: return "原厂 25ms / 20B 兼容档"
-        case .balanced: return "背压流控 + 12-14ms 推荐档"
+        case .safe: return "背压流控 + 20ms 稳妥兼容档"
+        case .balanced: return "背压流控 + 10-12ms 推荐档"
         case .fast: return "背压大包 + 7ms 极速档"
         }
     }
@@ -121,6 +121,8 @@ enum FirmwareUpgradePhase: Equatable {
 struct UpgradeTelemetry {
     var bytesSentOffset: Int = 0
     var totalBytes: Int = 0
+    var actualBytesTransferred: Int = 0
+    var isSecondPass: Bool = false
     var estimatedRemainingSeconds: Int?
     var throughputBytesPerSec: Double = 0
     var totalRetransmits: Int = 0
@@ -133,5 +135,47 @@ struct UpgradeTelemetry {
     var progress: Double {
         guard totalBytes > 0 else { return 0 }
         return min(max(Double(bytesSentOffset) / Double(totalBytes), 0), 1)
+    }
+}
+
+enum HUDFlashStorageCapability: Equatable {
+    case unknown
+    case probing
+    case supported
+    case unsupported
+}
+
+struct HUDFlashStorageState: Equatable {
+    var capability: HUDFlashStorageCapability = .unknown
+    var isWorking: Bool = false
+    var totalSectors: Int = 0
+    var usedSectors: Int = 0
+    var reclaimableSectors: Int = 0
+    var lastFreedSectors: Int = 0
+    var totalNodes: Int = 0
+    var incompleteCount: Int = 0
+    var duplicateOrCacheCount: Int = 0
+    var lastDeletedCount: Int = 0
+    var largestFreeSectors: Int = 0
+    var statusMessage: String = "连接车机后可检测 HUD 存储残留"
+
+    var totalBytes: Int { totalSectors * 4096 }
+    var usedBytes: Int { usedSectors * 4096 }
+    var freeBytes: Int { max(0, totalBytes - usedBytes) }
+    var reclaimableBytes: Int { reclaimableSectors * 4096 }
+    var lastFreedBytes: Int { lastFreedSectors * 4096 }
+    var largestFreeBytes: Int { largestFreeSectors * 4096 }
+
+    var usedRatio: Double {
+        guard totalSectors > 0 else { return 0 }
+        return min(max(Double(usedSectors) / Double(totalSectors), 0), 1)
+    }
+
+    var residueFileCount: Int {
+        incompleteCount + duplicateOrCacheCount
+    }
+
+    var hasResidue: Bool {
+        residueFileCount > 0 || reclaimableSectors > 0
     }
 }

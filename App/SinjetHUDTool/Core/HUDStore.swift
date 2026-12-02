@@ -27,11 +27,11 @@ final class HUDStore: ObservableObject {
     @Published var quickCheck = QuickCheckSummary()
     @Published var tpms = TPMSState()
 
-    // MARK: - HUD 控制与自动启停设置
-    @Published var axelaCalibration = AxelaPanelCalibration()
+    // MARK: - 自动启停设置
     @Published var autoStartStop = HUDAutoStartStopState()
 
-    // MARK: - `.pak` 固件刷机
+    // MARK: - `.pak` 固件刷机与存储清理
+    @Published var flashStorage = HUDFlashStorageState()
     @Published var speedMode: TransferSpeedMode = .balanced {
         didSet { bleManager.updateSpeedMode(speedMode) }
     }
@@ -57,6 +57,9 @@ final class HUDStore: ObservableObject {
     private var mcuUpgradeMethod: Int = 0 // 0=未识别, 1=旧版0x37-0x39, 2=新版0x3A
     private var heartbeatTimer: Timer?
     private var autoStartStopProbeTask: Task<Void, Never>?
+    private var flashStorageTask: Task<Void, Never>?
+    private var themeRefreshTask: Task<Void, Never>?
+    private var hasEnteredTempMenuForThemeRefresh = false
 
     private var vinPart0: String?
     private var vinPart1: String?
@@ -165,7 +168,7 @@ final class HUDStore: ObservableObject {
         bleManager.sendPayload(HUDCommands.tpmsSetHighTempAlarm(value), summary: "TPMS 高温阈值=\(value) (04 03)")
     }
 
-    // MARK: - 昂克赛拉 HUD OSD 按键与面板控制 (ID 0x06)
+    // MARK: - 昂克赛拉 HUD OSD 按键控制 (ID 0x06)
 
     enum AxelaButtonKey {
         case up, ok, down
@@ -181,47 +184,11 @@ final class HUDStore: ObservableObject {
         sendCurrentAxelaButtonState(label: pressed ? "按下" : "抬起")
     }
 
-    /// 单击脉冲（发 0x02 后本地立即清零，防止 MCU 轮询 06 00 重复触发）
-    func pulseAxelaButton(_ key: AxelaButtonKey, label: String = "单击") {
-        let up: UInt8 = (key == .up) ? 0x02 : 0x00
-        let down: UInt8 = (key == .down) ? 0x02 : 0x00
-        let ok: UInt8 = (key == .ok) ? 0x02 : 0x00
-        axelaUpState = 0
-        axelaDownState = 0
-        axelaOkState = 0
-        bleManager.sendPayload(
-            HUDCommands.axelaButton(up: up, down: down, ok: ok),
-            summary: "HUD 按键[\(label)] U=\(up) D=\(down) OK=\(ok) (06 00)"
-        )
-    }
-
     private func sendCurrentAxelaButtonState(label: String) {
         bleManager.sendPayload(
             HUDCommands.axelaButton(up: axelaUpState, down: axelaDownState, ok: axelaOkState),
             summary: "HUD 按键[\(label)] U=\(axelaUpState) D=\(axelaDownState) OK=\(axelaOkState) (06 00)"
         )
-    }
-
-    func testAxelaPanelOpen() {
-        bleManager.sendPayload(HUDCommands.axelaTestAngleOpen(), summary: "面板打开测试 (06 03)")
-    }
-
-    func testAxelaPanelClose() {
-        bleManager.sendPayload(HUDCommands.axelaTestAngleClose(), summary: "面板关闭测试 (06 05)")
-    }
-
-    func sendAxelaOpenCalibration(_ value: Int) {
-        let clamped = max(axelaCalibration.openMin, min(axelaCalibration.openMax, value))
-        axelaCalibration.openCurrent = clamped
-        let signed = Int8(clamping: clamped)
-        bleManager.sendPayload(HUDCommands.axelaPanelOpenCali(signed), summary: "写入翻盖打开标定=\(signed) (06 02)")
-    }
-
-    func sendAxelaCloseCalibration(_ value: Int) {
-        let clamped = max(axelaCalibration.closeMin, min(axelaCalibration.closeMax, value))
-        axelaCalibration.closeCurrent = clamped
-        let signed = Int8(clamping: clamped)
-        bleManager.sendPayload(HUDCommands.axelaPanelCloseCali(signed), summary: "写入翻盖关闭标定=\(signed) (06 04)")
     }
 
     // MARK: - 自动关闭发动机启停 (ID 0x08 / 0x01 / 0x07)
@@ -261,15 +228,99 @@ final class HUDStore: ObservableObject {
         )
     }
 
-    // MARK: - HUD 主题步进切换 (ID 0x08 / 0x01 / 0x05)
+    // MARK: - HUD SPI Flash 残留文件检测与清理 (ID 0x08 / 0x01 / 0x08)
 
-    /// 通用步进切主题（08 01 05 01 / 00；兼容所有原厂及其他车型 HUD）
+    func queryFlashStorage() {
+        guard connectionState.isConnected else {
+            flashStorage.statusMessage = "请先蓝牙连接车机"
+            return
+        }
+        guard !upgradePhase.isBusy else {
+            flashStorage.statusMessage = "固件传输期间暂不可检测存储"
+            return
+        }
+
+        if flashStorage.capability != .supported {
+            flashStorage.capability = .probing
+        }
+        flashStorage.isWorking = true
+        flashStorage.statusMessage = "正在扫描 HUD SPI Flash 空间与残留文件..."
+        bleManager.sendPayload(HUDCommands.queryFlashStorage(), summary: "查询 HUD SPI Flash 残留 (08 01 08 FF)")
+
+        flashStorageTask?.cancel()
+        flashStorageTask = Task { @MainActor [weak self] in
+            // 固件 OTA 空闲任务轮询周期约 3.3s，预留 5.5s 超时避免误判
+            try? await Task.sleep(nanoseconds: 5_500_000_000)
+            guard let self, !Task.isCancelled else { return }
+            if self.connectionState.isConnected && self.flashStorage.isWorking {
+                self.flashStorage.isWorking = false
+                if self.flashStorage.capability == .probing {
+                    self.flashStorage.capability = .unsupported
+                    self.flashStorage.statusMessage = "当前固件未内置存储清理功能（需刷入 20261207 及以上固件）"
+                } else {
+                    self.flashStorage.statusMessage = "扫描超时，请稍后重试"
+                }
+            }
+        }
+    }
+
+    func cleanFlashResidue() {
+        guard connectionState.isConnected, !upgradePhase.isBusy else { return }
+        flashStorage.isWorking = true
+        flashStorage.statusMessage = "正在安全擦除中断残留与旧版重复文件，请保持供电..."
+        bleManager.sendPayload(HUDCommands.cleanFlashResidue(), summary: "清理 HUD SPI Flash 残留 (08 01 08 01)")
+
+        flashStorageTask?.cancel()
+        flashStorageTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 18_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            if self.connectionState.isConnected && self.flashStorage.isWorking {
+                self.flashStorage.isWorking = false
+                self.flashStorage.statusMessage = "清理响应超时，可点击「重新检测」确认剩余空间"
+            }
+        }
+    }
+
+    // MARK: - HUD 主题步进切换 (ID 0x08)
+
+    /// 首个内置“零闪烁切主题 + 允许平刷”补丁的自制固件版本
+    private static let zeroFlickerMinVersion: UInt32 = 20261204
+
+    /// 通用步进切主题（08 01 05 01 / 00）
+    /// - 固件版本 >= 20261204：固件内原生零闪烁刷新，直接发送 `08 01 05` 即可。
+    /// - 早期固件（< 20261204）：自动发 `08 00 04`（暂入菜单页）→ `08 00 01`（回主页）触发重绘。
     func stepTheme(next: Bool) {
         guard connectionState.isConnected, !upgradePhase.isBusy else { return }
         bleManager.sendPayload(
             HUDCommands.stepTheme(next: next),
             summary: next ? "步进切换下一套主题 (08 01 05 01)" : "步进切换上一套主题 (08 01 05 00)"
         )
+        if deviceInfo.mcuVersion < Self.zeroFlickerMinVersion {
+            scheduleThemeScreenRefresh()
+        }
+    }
+
+    private func scheduleThemeScreenRefresh() {
+        themeRefreshTask?.cancel()
+        themeRefreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if !self.hasEnteredTempMenuForThemeRefresh {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard !Task.isCancelled, self.connectionState.isConnected, !self.upgradePhase.isBusy else { return }
+                self.hasEnteredTempMenuForThemeRefresh = true
+                self.bleManager.sendPayload(
+                    HUDCommands.enterOSDMenuPage(),
+                    summary: "刷新主题：暂切菜单页 (08 00 04)"
+                )
+            }
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled, self.connectionState.isConnected, !self.upgradePhase.isBusy else { return }
+            self.hasEnteredTempMenuForThemeRefresh = false
+            self.bleManager.sendPayload(
+                HUDCommands.returnToMainPage(),
+                summary: "刷新主题：返回主页重绘 (08 00 01)"
+            )
+        }
     }
 
     // MARK: - `.pak` 固件加载、远程清单拉取与刷机控制
@@ -376,8 +427,8 @@ final class HUDStore: ObservableObject {
         guard report.swModules.contains(deviceInfo.mcuMagic) else {
             return "型号不匹配：HUD 为 \(deviceInfo.mcuMagic)，固件为 \(report.swModules.joined(separator: "/"))"
         }
-        if !deviceInfo.isBootloaderMode && deviceInfo.mcuVersion > 0 && report.fileVersion <= deviceInfo.mcuVersion {
-            return "版本号必须高于本机当前版本（本机 \(deviceInfo.mcuVersion)，固件 \(report.fileVersion)）"
+        if !deviceInfo.isBootloaderMode && deviceInfo.mcuVersion > 0 && report.fileVersion < deviceInfo.mcuVersion {
+            return "版本号不能低于本机当前版本（本机 \(deviceInfo.mcuVersion)，固件 \(report.fileVersion)）"
         }
         return nil
     }
@@ -389,6 +440,10 @@ final class HUDStore: ObservableObject {
         }
         guard let data = loadedPakData, let report = loadedPakReport else { return }
 
+        themeRefreshTask?.cancel()
+        flashStorageTask?.cancel()
+        flashStorage.isWorking = false
+        hasEnteredTempMenuForThemeRefresh = false
         resetUpgradeTelemetry(totalBytes: data.count)
         upgradeTelemetry.startedAt = Date()
         throughputWindowStart = Date()
@@ -760,7 +815,7 @@ final class HUDStore: ObservableObject {
         }
     }
 
-    // MARK: - ID 0x06 昂克赛拉面板校准 / 硬件信息 / MCU 错误日志
+    // MARK: - ID 0x06 昂克赛拉按键轮询 / 硬件信息 / MCU 错误日志
 
     private func handleID06(_ msg: Data) {
         guard let subCmd = msg.first else { return }
@@ -768,26 +823,6 @@ final class HUDStore: ObservableObject {
         case 0x00:
             // MCU 轮询昂克赛拉按键状态
             sendCurrentAxelaButtonState(label: "应答轮询")
-        case 0x02:
-            guard msg.count >= 4 else { return }
-            let cur = Int(Int8(bitPattern: msg[1]))
-            let minV = Int(Int8(bitPattern: msg[2]))
-            let maxV = Int(Int8(bitPattern: msg[3]))
-            axelaCalibration.openCurrent = cur
-            axelaCalibration.openMin = min(minV, maxV)
-            axelaCalibration.openMax = max(minV, maxV)
-            axelaCalibration.hasOpenRange = true
-            appendLog(.rx, summary: "翻盖打开校准：当前=\(cur) 范围=[\(minV), \(maxV)]", hex: msg.hexSpacedString)
-        case 0x04:
-            guard msg.count >= 4 else { return }
-            let cur = Int(Int8(bitPattern: msg[1]))
-            let minV = Int(Int8(bitPattern: msg[2]))
-            let maxV = Int(Int8(bitPattern: msg[3]))
-            axelaCalibration.closeCurrent = cur
-            axelaCalibration.closeMin = min(minV, maxV)
-            axelaCalibration.closeMax = max(minV, maxV)
-            axelaCalibration.hasCloseRange = true
-            appendLog(.rx, summary: "翻盖关闭校准：当前=\(cur) 范围=[\(minV), \(maxV)]", hex: msg.hexSpacedString)
         case 0xAA:
             guard msg.count >= 12 else { return }
             deviceInfo.pcbVersion = msg[1]
@@ -833,6 +868,76 @@ final class HUDStore: ObservableObject {
                 summary: "自动关闭启停同步 (08 01 07)：\(enabled ? "开启" : "关闭")",
                 hex: msg.hexSpacedString
             )
+            return
+        }
+
+        // 08 01 08 <status> <totalSec:u16LE> <usedSec:u16LE> <metricSec:u16LE> <nodes> <inc> <dupCache> <deleted> <largestFreeSec:u16LE>
+        if msg.count >= 15 && msg[0] == 0x01 && msg[1] == 0x08,
+           let totalSec = msg.readUInt16LE(at: 3),
+           let usedSec = msg.readUInt16LE(at: 5),
+           let metricSec = msg.readUInt16LE(at: 7),
+           let largestFreeSec = msg.readUInt16LE(at: 13) {
+            flashStorageTask?.cancel()
+            flashStorage.capability = .supported
+            flashStorage.isWorking = false
+
+            let status = msg[2]
+            if status == 2 {
+                flashStorage.statusMessage = "HUD 当前正在升级中，请等待升级完成后再清理"
+                appendLog(.warn, summary: "HUD Flash 清理拒绝：正在升级中 (08 01 08 02)", hex: msg.hexSpacedString)
+                return
+            }
+            if status == 3 {
+                flashStorage.statusMessage = "HUD 临时内存不足，请稍后重试"
+                appendLog(.warn, summary: "HUD Flash 清理失败：内存不足 (08 01 08 03)", hex: msg.hexSpacedString)
+                return
+            }
+
+            let totalNodes = Int(msg[9])
+            let incCnt = Int(msg[10])
+            let dupCacheCnt = Int(msg[11])
+            let deletedCnt = Int(msg[12])
+
+            flashStorage.totalSectors = Int(totalSec)
+            flashStorage.usedSectors = Int(usedSec)
+            flashStorage.totalNodes = totalNodes
+            flashStorage.incompleteCount = incCnt
+            flashStorage.duplicateOrCacheCount = dupCacheCnt
+            flashStorage.largestFreeSectors = Int(largestFreeSec)
+
+            if status == 1 {
+                flashStorage.reclaimableSectors = 0
+                flashStorage.lastFreedSectors = Int(metricSec)
+                flashStorage.lastDeletedCount = deletedCnt
+                let freedKB = Double(Int(metricSec) * 4096) / 1024.0
+                if deletedCnt > 0 {
+                    flashStorage.statusMessage = String(format: "清理完成：已删除 %d 个残留文件，释放 %.0f KB 空间", deletedCnt, freedKB)
+                } else {
+                    flashStorage.statusMessage = "存储状态良好，没有发现可安全删除的残留文件"
+                }
+                appendLog(
+                    .rx,
+                    summary: "HUD Flash 清理完成：删 \(deletedCnt) 项，释放 \(Int(metricSec) * 4) KB，最大连续空闲 \(Int(largestFreeSec) * 4) KB (08 01 08)",
+                    hex: msg.hexSpacedString
+                )
+            } else {
+                flashStorage.reclaimableSectors = Int(metricSec)
+                let residueCnt = incCnt + dupCacheCnt
+                let reclaimKB = Double(Int(metricSec) * 4096) / 1024.0
+                if residueCnt > 0 {
+                    flashStorage.statusMessage = String(
+                        format: "发现 %d 个残留文件（中断 %d · 旧版/缓存 %d），可释放 %.0f KB",
+                        residueCnt, incCnt, dupCacheCnt, reclaimKB
+                    )
+                } else {
+                    flashStorage.statusMessage = "存储干净，无中断残留或旧版重复文件"
+                }
+                appendLog(
+                    .rx,
+                    summary: "HUD Flash 扫描：已用 \(Int(usedSec) * 4)/\(Int(totalSec) * 4) KB，可清理 \(Int(metricSec) * 4) KB（\(residueCnt) 项）(08 01 08)",
+                    hex: msg.hexSpacedString
+                )
+            }
             return
         }
     }
@@ -937,14 +1042,34 @@ final class HUDStore: ObservableObject {
                 upgradePhase = .transferring
             }
 
-            // 统计重传并触发自动降速保险
+            // 统计重传并触发自动降速保险：
+            // HUD OTA 采用两遍扫描：Pass 1 顺序扫描所有记录头直到文件尾，Pass 2 回到文件头下载变更记录。
+            // 偏移大幅回跳 (> 4KB) 属于合法的 Pass 1 -> Pass 2 切换，不是丢包重传！
             let isRetransmit: Bool
-            if let lastOff = lastRequestedOffset, offset == lastOff {
-                isRetransmit = true
-                upgradeTelemetry.consecutiveSameOffsetRetransmits += 1
-            } else if offset < maxRequestedOffset {
-                isRetransmit = true
-                upgradeTelemetry.consecutiveSameOffsetRetransmits = 1
+            if let lastOff = lastRequestedOffset {
+                if offset == lastOff {
+                    isRetransmit = true
+                    upgradeTelemetry.consecutiveSameOffsetRetransmits += 1
+                } else if offset < lastOff {
+                    if lastOff - offset > 4096 {
+                        // Pass 1 -> Pass 2 合法重置（回到前部开始写变更文件）
+                        isRetransmit = false
+                        upgradeTelemetry.isSecondPass = true
+                        upgradeTelemetry.consecutiveSameOffsetRetransmits = 0
+                        recentRetransmitFlags.removeAll()
+                        maxRequestedOffset = offset
+                        upgradeTelemetry.bytesSentOffset = Int(offset)
+                        appendLog(.info, summary: "HUD 进入第 2 阶段：开始写入变更/缺失记录 (off=\(offset))", hex: "")
+                    } else {
+                        // 同一 4KB 扇区内的回退请求，才是真正的丢包超时重传
+                        isRetransmit = true
+                        upgradeTelemetry.consecutiveSameOffsetRetransmits += 1
+                    }
+                } else {
+                    isRetransmit = false
+                    upgradeTelemetry.consecutiveSameOffsetRetransmits = 0
+                    maxRequestedOffset = max(maxRequestedOffset, offset)
+                }
             } else {
                 isRetransmit = false
                 upgradeTelemetry.consecutiveSameOffsetRetransmits = 0
@@ -968,6 +1093,7 @@ final class HUDStore: ObservableObject {
             let chunk = data.subdata(in: start..<(start + sendLen))
 
             upgradeTelemetry.dataRequests += 1
+            upgradeTelemetry.actualBytesTransferred += sendLen
             upgradeTelemetry.bytesSentOffset = max(upgradeTelemetry.bytesSentOffset, start + sendLen)
 
             // 统计实测吞吐率
@@ -985,7 +1111,7 @@ final class HUDStore: ObservableObject {
             }
 
             let resp = HUDCommands.sendUpgradeFileChunk(offset: offset, slice: chunk)
-            bleManager.sendPayload(resp, summary: "3A 20 off=\(offset) len=\(sendLen)", suppressLog: true)
+            bleManager.sendUpgradeChunkPayload(resp, offset: offset)
 
         case 0x23:
             guard payload.count >= 6, let sec = payload.readInt32LE(at: 2) else { return }
@@ -993,7 +1119,7 @@ final class HUDStore: ObservableObject {
 
         case 0x31:
             guard payload.count >= 7, let readyVersion = payload.readUInt32LE(at: 3) else { return }
-            if deviceInfo.isBootloaderMode || readyVersion > deviceInfo.mcuVersion {
+            if deviceInfo.isBootloaderMode || (readyVersion > 0 && readyVersion >= deviceInfo.mcuVersion) {
                 upgradeTelemetry.bytesSentOffset = upgradeTelemetry.totalBytes
                 upgradePhase = .readyToReboot(readyVersion: readyVersion)
                 appendLog(.info, summary: "固件传输与校验全部完成！就绪版本=\(readyVersion) (3A 31)", hex: payload.hexSpacedString)
@@ -1007,9 +1133,9 @@ final class HUDStore: ObservableObject {
     private func evaluateAutoThrottleIfNeeded() {
         guard autoThrottleEnabled else { return }
         let recentCount = recentRetransmitFlags.filter { $0 }.count
-        let shouldStepDown = upgradeTelemetry.consecutiveSameOffsetRetransmits >= 2 || recentCount >= 3
+        let shouldStepDown = upgradeTelemetry.consecutiveSameOffsetRetransmits >= 3 || recentCount >= 5
         guard shouldStepDown,
-              Date().timeIntervalSince(lastAutoThrottleAt) >= 2.0,
+              Date().timeIntervalSince(lastAutoThrottleAt) >= 4.0,
               let lower = speedMode.steppedDown else {
             return
         }
@@ -1069,11 +1195,13 @@ extension HUDStore: BLEManagerDelegate {
             self.vinPart0 = nil
             self.vinPart1 = nil
             self.vin = ""
+            self.themeRefreshTask?.cancel()
+            self.hasEnteredTempMenuForThemeRefresh = false
             if self.upgradePhase == .rebootTriggered {
                 self.upgradePhase = (self.loadedPakReport?.isStructurallyValid == true) ? .validatedReady : .idle
             }
 
-            // 建连握手：对时 + 上报页面 + 立即探测版本、Magic 与自动启停状态
+            // 建连握手：对时 + 上报页面 + 立即探测版本、Magic、自动启停与存储状态
             self.syncTimeNow()
             self.setAppPage(self.currentAppPage)
             self.bleManager.sendPayload(HUDCommands.reqMCUMagic(), summary: "查询 MCU Magic (3A 10)")
@@ -1081,6 +1209,8 @@ extension HUDStore: BLEManagerDelegate {
             self.autoStartStop.capability = .probing
             self.autoStartStop.isPending = false
             self.queryAutoStartStop()
+            self.flashStorage = HUDFlashStorageState(capability: .probing, isWorking: false, statusMessage: "正在检测 HUD 存储空间...")
+            self.queryFlashStorage()
             self.startHeartbeatTimer()
         }
     }
@@ -1089,9 +1219,13 @@ extension HUDStore: BLEManagerDelegate {
         Task { @MainActor in
             self.stopHeartbeatTimer()
             self.autoStartStopProbeTask?.cancel()
+            self.flashStorageTask?.cancel()
+            self.themeRefreshTask?.cancel()
+            self.hasEnteredTempMenuForThemeRefresh = false
             self.autoStartStop.capability = .unknown
             self.autoStartStop.isPending = false
             self.autoStartStop.statusMessage = "连接车机后自动读取当前启停开关状态"
+            self.flashStorage = HUDFlashStorageState()
             self.connectedDeviceName = ""
             self.hasSentAppInitOK = false
             self.mcuUpgradeMethod = 0

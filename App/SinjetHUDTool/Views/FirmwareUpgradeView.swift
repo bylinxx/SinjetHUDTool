@@ -7,6 +7,7 @@ struct FirmwareUpgradeView: View {
     @State private var showFileImporter = false
     @State private var showStartFlashConfirm = false
     @State private var showRebootConfirm = false
+    @State private var showCleanFlashConfirm = false
     @State private var showRemoteURLInput = false
     @FocusState private var isURLFieldFocused: Bool
 
@@ -15,6 +16,7 @@ struct FirmwareUpgradeView: View {
             ScrollView {
                 VStack(spacing: HUDDesign.sectionSpacing) {
                     hudTargetHeroCard
+                    flashStorageSection
                     sourceSection
                     if let report = store.loadedPakReport {
                         precheckReportSection(report)
@@ -71,6 +73,14 @@ struct FirmwareUpgradeView: View {
                 }
             } message: {
                 Text("将下发安全刷写重启指令。HUD 将立即断开蓝牙并重启刷写，请保持车辆供电直至重启完成。")
+            }
+            .alert("确认清理 HUD 存储残留文件？", isPresented: $showCleanFlashConfirm) {
+                Button("取消", role: .cancel) {}
+                Button("确认清理", role: .destructive) {
+                    store.cleanFlashResidue()
+                }
+            } message: {
+                Text("将安全擦除 HUD SPI Flash 中的传输中断残留、过期缓存与旧版重复副本（会先校验当前生效文件 MD5，绝不删除唯一生效的字体与主题资源）。清理期间请保持供电。")
             }
         }
         .navigationViewStyle(.stack)
@@ -142,6 +152,116 @@ struct FirmwareUpgradeView: View {
         .padding(.vertical, 4)
         .background(Color.white.opacity(0.12))
         .clipShape(Capsule())
+    }
+
+    // MARK: - HUD 存储空间与残留清理
+
+    private var flashStorageSection: some View {
+        let storage = store.flashStorage
+        let pillText: String
+        let pillColor: Color
+        switch storage.capability {
+        case .unknown:
+            pillText = "未连接"
+            pillColor = .secondary
+        case .probing:
+            pillText = "检测中"
+            pillColor = .blue
+        case .unsupported:
+            pillText = "需 261207+"
+            pillColor = .orange
+        case .supported:
+            if storage.isWorking {
+                pillText = "处理中"
+                pillColor = .blue
+            } else if storage.hasResidue {
+                pillText = "发现 \(storage.residueFileCount) 项残留"
+                pillColor = .orange
+            } else {
+                pillText = "空间健康"
+                pillColor = .green
+            }
+        }
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HUDSectionHeader(title: "HUD 存储与残留清理") {
+                HUDStatusPill(text: pillText, color: pillColor)
+            }
+
+            HUDCard {
+                if storage.capability == .supported && storage.totalSectors > 0 {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(String(format: "已用 %.2f / %.2f MB", Double(storage.usedBytes) / 1_048_576.0, Double(storage.totalBytes) / 1_048_576.0))
+                                .font(.subheadline.weight(.semibold).monospacedDigit())
+                            Spacer()
+                            Text(String(format: "最大连续空闲 %.2f MB", Double(storage.largestFreeBytes) / 1_048_576.0))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundColor(.secondary)
+                        }
+
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(Color(.tertiarySystemFill))
+                                Capsule()
+                                    .fill(storage.usedRatio > 0.85 ? Color.orange : Color.accentColor)
+                                    .frame(width: max(0, geo.size.width * CGFloat(storage.usedRatio)))
+                            }
+                        }
+                        .frame(height: 8)
+
+                        HStack(spacing: 10) {
+                            telemetryTile(label: "文件节点", value: "\(storage.totalNodes) 个")
+                            telemetryTile(label: "中断残留", value: "\(storage.incompleteCount) 个")
+                            telemetryTile(
+                                label: "可释放",
+                                value: storage.reclaimableBytes >= 1_048_576
+                                    ? String(format: "%.2f MB", Double(storage.reclaimableBytes) / 1_048_576.0)
+                                    : String(format: "%.0f KB", Double(storage.reclaimableBytes) / 1024.0)
+                            )
+                        }
+                    }
+                }
+
+                statusBanner(
+                    icon: storage.capability == .unsupported ? "info.circle.fill" : (storage.hasResidue ? "exclamationmark.triangle.fill" : "internaldrive.fill"),
+                    text: storage.statusMessage,
+                    color: storage.capability == .unsupported ? .orange : (storage.hasResidue ? .orange : .secondary)
+                )
+
+                HStack(spacing: 10) {
+                    Button {
+                        store.queryFlashStorage()
+                    } label: {
+                        Label(storage.isWorking ? "扫描中..." : "检测残留", systemImage: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(!store.connectionState.isConnected || store.upgradePhase.isBusy || storage.isWorking)
+
+                    Button(role: .destructive) {
+                        showCleanFlashConfirm = true
+                    } label: {
+                        Label("清理残留文件", systemImage: "trash")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(storage.hasResidue ? .orange : .accentColor)
+                    .disabled(
+                        !store.connectionState.isConnected ||
+                        store.upgradePhase.isBusy ||
+                        storage.isWorking ||
+                        storage.capability != .supported ||
+                        !storage.hasResidue
+                    )
+                }
+            }
+        }
     }
 
     // MARK: - 步骤 1：选择固件来源
@@ -400,9 +520,9 @@ struct FirmwareUpgradeView: View {
                 // 状态 + 百分比大字
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(store.upgradePhase.title)
+                        Text(transferStageTitle)
                             .font(.subheadline.weight(.semibold))
-                        Text(String(format: "%d / %d B", store.upgradeTelemetry.bytesSentOffset, store.upgradeTelemetry.totalBytes))
+                        Text(transferByteSummary)
                             .font(.caption2.monospacedDigit())
                             .foregroundColor(.secondary)
                     }
@@ -492,6 +612,24 @@ struct FirmwareUpgradeView: View {
                 }
             }
         }
+    }
+
+    private var transferStageTitle: String {
+        if store.upgradePhase == .transferring {
+            return store.upgradeTelemetry.isSecondPass
+                ? "第 2 阶段：正在写入变更固件数据..."
+                : "第 1 阶段：正在校验扫描记录头..."
+        }
+        return store.upgradePhase.title
+    }
+
+    private var transferByteSummary: String {
+        let t = store.upgradeTelemetry
+        if t.actualBytesTransferred > 0 {
+            let sentKB = Double(t.actualBytesTransferred) / 1024.0
+            return String(format: "位置 %d / %d B · 实传 %.1f KB", t.bytesSentOffset, t.totalBytes, sentKB)
+        }
+        return String(format: "%d / %d B", t.bytesSentOffset, t.totalBytes)
     }
 
     private var progressAccentColor: Color {

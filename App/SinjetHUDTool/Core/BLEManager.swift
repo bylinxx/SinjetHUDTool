@@ -42,8 +42,14 @@ final class BLEManager: NSObject {
     private var mcuRxRate: UInt32 = 800
     private var speedMode: TransferSpeedMode = .balanced
 
-    // 待发字节队列（支持低功耗按需调度）
-    private var pendingBytes = Data()
+    // 待发帧队列（支持升级分片去重、防 3 秒超时雪崩与低功耗按需调度）
+    private struct PendingFrame {
+        let upgradeOffset: UInt32?
+        let data: Data
+    }
+
+    private var pendingFrames: [PendingFrame] = []
+    private var activeFrameBytes = Data()
     private var txTimer: DispatchSourceTimer?
     private var awaitingWriteResponse: Bool = false
     private var writeResponseDeadline: Date?
@@ -155,14 +161,15 @@ final class BLEManager: NSObject {
 
     func clearPendingWrites() {
         bleQueue.async {
-            self.pendingBytes.removeAll(keepingCapacity: false)
+            self.pendingFrames.removeAll(keepingCapacity: false)
+            self.activeFrameBytes.removeAll(keepingCapacity: false)
             self.awaitingWriteResponse = false
             self.writeResponseDeadline = nil
             self.stopTxTimer()
         }
     }
 
-    /// 封装并入队发送指令
+    /// 封装并入队发送控制指令（永不丢弃）
     func sendPayload(_ payload: Data, summary: String, suppressLog: Bool = false) {
         let frame = FrameCodec.encode(payload: payload)
         bleQueue.async {
@@ -171,7 +178,7 @@ final class BLEManager: NSObject {
                   self.writeCharacteristic != nil else {
                 return
             }
-            self.pendingBytes.append(frame)
+            self.pendingFrames.append(PendingFrame(upgradeOffset: nil, data: frame))
             if !suppressLog {
                 self.emitLog(.tx, summary: summary, hex: frame.hexSpacedString)
             }
@@ -181,25 +188,62 @@ final class BLEManager: NSObject {
         }
     }
 
+    /// 封装并入队发送固件分片（带同偏移去重与上限保护，防止撞上 MCU 3 秒超时后队列雪崩）
+    func sendUpgradeChunkPayload(_ payload: Data, offset: UInt32) {
+        let frame = FrameCodec.encode(payload: payload)
+        bleQueue.async {
+            guard self.connectionState == .ready,
+                  self.activePeripheral != nil,
+                  self.writeCharacteristic != nil else {
+                return
+            }
+            // 同偏移已在排队中，无需重复入队
+            if self.pendingFrames.contains(where: { $0.upgradeOffset == offset }) {
+                return
+            }
+            // 队列积压超过 24 个分片（>4.8KB，超过单扇区窗口）时丢弃最旧的过期分片，绝不丢弃控制帧
+            var queuedChunks = self.pendingFrames.reduce(0) { $0 + ($1.upgradeOffset != nil ? 1 : 0) }
+            while queuedChunks >= 24, let oldIdx = self.pendingFrames.firstIndex(where: { $0.upgradeOffset != nil }) {
+                self.pendingFrames.remove(at: oldIdx)
+                queuedChunks -= 1
+            }
+
+            self.pendingFrames.append(PendingFrame(upgradeOffset: offset, data: frame))
+            self.ensureTxTimerRunning()
+            self.pumpTxQueue()
+        }
+    }
+
     // MARK: - 内部流控与发送调度
 
     private func currentFlowParams() -> (intervalMs: Int, chunkLimit: Int, packetsPerTick: Int) {
         switch speedMode {
         case .safe:
-            // 完全对齐原厂写线程参数
-            let chunk = (mcuRxRate < 5000 || currentModuleType == 3) ? 20 : currentMaxWriteLength
-            let burst = (currentModuleType == 2 || currentModuleType == 3) ? 4 : 1
-            return (25, max(20, min(chunk, currentMaxWriteLength)), burst)
+            // 稳妥档：兼顾老蓝牙模块与 MCU 3 秒超时门槛，避免 20B/25ms (800B/s) 拖垮传输
+            let chunk = (mcuRxRate < 5000 && currentMaxWriteLength <= 20) ? 20 : min(currentMaxWriteLength, 60)
+            let burst = (currentModuleType == 2 || currentModuleType == 3) ? 4 : 2
+            return (20, max(20, min(chunk, currentMaxWriteLength)), burst)
         case .balanced:
             if mcuRxRate >= 5000 {
-                let chunk = min(currentMaxWriteLength, 100)
-                return (12, max(20, chunk), 2)
+                let chunk = min(currentMaxWriteLength, 120)
+                return (10, max(20, chunk), 3)
             } else {
-                return (14, 20, 2)
+                let chunk = min(currentMaxWriteLength, 60)
+                return (12, max(20, chunk), 2)
             }
         case .fast:
             let chunk = min(currentMaxWriteLength, 210)
             return (7, max(20, chunk), 4)
+        }
+    }
+
+    private var hasPendingTxData: Bool {
+        !activeFrameBytes.isEmpty || !pendingFrames.isEmpty
+    }
+
+    private func refillActiveBytesIfNeeded() {
+        while activeFrameBytes.isEmpty, !pendingFrames.isEmpty {
+            activeFrameBytes.append(pendingFrames.removeFirst().data)
         }
     }
 
@@ -222,7 +266,7 @@ final class BLEManager: NSObject {
     private func rescheduleTimerIfNeeded() {
         guard txTimer != nil else { return }
         stopTxTimer()
-        if !pendingBytes.isEmpty {
+        if hasPendingTxData {
             ensureTxTimerRunning()
         }
     }
@@ -240,7 +284,8 @@ final class BLEManager: NSObject {
             return
         }
 
-        if pendingBytes.isEmpty {
+        refillActiveBytesIfNeeded()
+        if activeFrameBytes.isEmpty {
             stopTxTimer()
             return
         }
@@ -254,13 +299,13 @@ final class BLEManager: NSObject {
                 awaitingWriteResponse = false
             }
             let params = currentFlowParams()
-            let count = min(params.chunkLimit, pendingBytes.count)
-            let chunk = pendingBytes.prefix(count)
-            pendingBytes.removeFirst(count)
+            let count = min(params.chunkLimit, activeFrameBytes.count)
+            let chunk = activeFrameBytes.prefix(count)
+            activeFrameBytes.removeFirst(count)
             awaitingWriteResponse = true
             writeResponseDeadline = Date().addingTimeInterval(0.25)
             peripheral.writeValue(Data(chunk), for: writeChar, type: .withResponse)
-            if pendingBytes.isEmpty {
+            if !hasPendingTxData {
                 stopTxTimer()
             }
             return
@@ -269,19 +314,23 @@ final class BLEManager: NSObject {
         // WriteWithoutResponse 结合系统背压
         let params = currentFlowParams()
         var sentPackets = 0
-        while sentPackets < params.packetsPerTick && !pendingBytes.isEmpty {
-            if speedMode != .safe && !peripheral.canSendWriteWithoutResponse {
+        while sentPackets < params.packetsPerTick {
+            refillActiveBytesIfNeeded()
+            if activeFrameBytes.isEmpty {
+                break
+            }
+            if !peripheral.canSendWriteWithoutResponse {
                 // 等待 peripheralIsReady(toSendWriteWithoutResponse:) 唤醒
                 return
             }
-            let count = min(params.chunkLimit, pendingBytes.count)
-            let chunk = pendingBytes.prefix(count)
-            pendingBytes.removeFirst(count)
+            let count = min(params.chunkLimit, activeFrameBytes.count)
+            let chunk = activeFrameBytes.prefix(count)
+            activeFrameBytes.removeFirst(count)
             peripheral.writeValue(Data(chunk), for: writeChar, type: .withoutResponse)
             sentPackets += 1
         }
 
-        if pendingBytes.isEmpty {
+        if !hasPendingTxData {
             stopTxTimer()
         }
     }
@@ -290,7 +339,8 @@ final class BLEManager: NSObject {
 
     private func resetLinkState() {
         stopTxTimer()
-        pendingBytes.removeAll(keepingCapacity: false)
+        pendingFrames.removeAll(keepingCapacity: false)
+        activeFrameBytes.removeAll(keepingCapacity: false)
         awaitingWriteResponse = false
         writeResponseDeadline = nil
         notifyCharacteristic = nil

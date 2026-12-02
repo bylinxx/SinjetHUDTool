@@ -165,43 +165,65 @@ struct CarDataView: View {
         }
     }
 
-    // MARK: - 实时工况指标四宫格
+    // MARK: - 实时工况指标
+
+    private var hasValidFuelConsumption: Bool {
+        if let value = store.liveMetrics.fuelConsumption, value > 0 {
+            return true
+        }
+        return false
+    }
 
     private var secondaryMetricsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HUDSectionHeader(title: "实时工况")
 
-            LazyVGrid(columns: twoColumns, spacing: 12) {
-                metricTile(
-                    title: "电瓶电压",
-                    value: store.liveMetrics.voltage.map { String(format: "%.2f", $0) } ?? "--",
-                    unit: "V",
-                    icon: "battery.100",
-                    tint: .green,
-                    alert: store.liveMetrics.voltageAlarmFlag != 0
-                )
-
-                metricTile(
-                    title: "冷却液水温",
-                    value: store.liveMetrics.coolantTemp.map { "\($0)" } ?? "--",
-                    unit: "℃",
-                    icon: "thermometer",
-                    tint: .orange,
-                    alert: store.liveMetrics.coolantAlarmFlag != 0
-                )
-
-                fuelMetricTile
-
-                metricTile(
-                    title: "瞬时 / 平均油耗",
-                    value: store.liveMetrics.fuelConsumption.map { String(format: "%.1f", $0) } ?? "--",
-                    unit: "L/100km",
-                    icon: "drop.fill",
-                    tint: .indigo,
-                    alert: false
-                )
+            if hasValidFuelConsumption {
+                LazyVGrid(columns: twoColumns, spacing: 12) {
+                    voltageMetricTile
+                    coolantMetricTile
+                    fuelMetricTile
+                    metricTile(
+                        title: "瞬时 / 平均油耗",
+                        value: store.liveMetrics.fuelConsumption.map { String(format: "%.1f", $0) } ?? "--",
+                        unit: "L/100km",
+                        icon: "drop.fill",
+                        tint: .indigo,
+                        alert: false
+                    )
+                }
+            } else {
+                VStack(spacing: 12) {
+                    LazyVGrid(columns: twoColumns, spacing: 12) {
+                        voltageMetricTile
+                        coolantMetricTile
+                    }
+                    fuelMetricTile
+                }
             }
         }
+    }
+
+    private var voltageMetricTile: some View {
+        metricTile(
+            title: "电瓶电压",
+            value: store.liveMetrics.voltage.map { String(format: "%.2f", $0) } ?? "--",
+            unit: "V",
+            icon: "battery.100",
+            tint: .green,
+            alert: store.liveMetrics.voltageAlarmFlag != 0
+        )
+    }
+
+    private var coolantMetricTile: some View {
+        metricTile(
+            title: "冷却液水温",
+            value: store.liveMetrics.coolantTemp.map { "\($0)" } ?? "--",
+            unit: "℃",
+            icon: "thermometer",
+            tint: .orange,
+            alert: store.liveMetrics.coolantAlarmFlag != 0
+        )
     }
 
     private func metricTile(

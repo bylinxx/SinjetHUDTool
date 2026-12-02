@@ -117,18 +117,6 @@ struct QuickCheckSummary {
     var lastUpdated: Date?
 }
 
-struct AxelaPanelCalibration {
-    var openCurrent: Int = 0
-    var openMin: Int = -50
-    var openMax: Int = 50
-    var hasOpenRange: Bool = false
-
-    var closeCurrent: Int = 0
-    var closeMin: Int = -50
-    var closeMax: Int = 50
-    var hasCloseRange: Bool = false
-}
-
 // MARK: - TPMS 胎压监测 (ID 0x04)
 
 enum TirePosition: Int, CaseIterable, Identifiable {

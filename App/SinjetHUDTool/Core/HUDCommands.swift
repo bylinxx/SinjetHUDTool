@@ -69,31 +69,25 @@ enum HUDCommands {
         Data([0x06, 0x00, up, down, ok])
     }
 
-    static func axelaPanelOpenCali(_ value: Int8) -> Data {
-        Data([0x06, 0x02, UInt8(bitPattern: value)])
-    }
-
-    static func axelaTestAngleOpen() -> Data {
-        Data([0x06, 0x03])
-    }
-
-    static func axelaPanelCloseCali(_ value: Int8) -> Data {
-        Data([0x06, 0x04, UInt8(bitPattern: value)])
-    }
-
-    static func axelaTestAngleClose() -> Data {
-        Data([0x06, 0x05])
-    }
-
     static func mcuErrorMsgAck() -> Data {
         Data([0x06, 0xAC, 0x00])
     }
 
-    // MARK: - ID 0x08 主题步进切换
+    // MARK: - ID 0x08 主题步进与页面刷新
 
     /// 通用步进切主题（兼容全部原厂与其他车型 HUD：next=true -> 下一个，false -> 上一个）
     static func stepTheme(next: Bool) -> Data {
         Data([0x08, 0x01, 0x05, next ? 0x01 : 0x00])
+    }
+
+    /// 切入 OSD 菜单页 (Page 0x11)，用于配合 `returnToMainPage()` 触发固件整页重绘刷新主题
+    static func enterOSDMenuPage() -> Data {
+        Data([0x08, 0x00, 0x04])
+    }
+
+    /// 返回 HUD 主界面（非导航回 Page 8，导航中回 Page 7）
+    static func returnToMainPage() -> Data {
+        Data([0x08, 0x00, 0x01])
     }
 
     // MARK: - ID 0x08 / 0x01 / 0x07 自动关闭发动机启停 (i-Stop)
@@ -106,6 +100,18 @@ enum HUDCommands {
     /// 设置「自动关闭发动机启停」开关（true=开启自动关闭启停，false=关闭）
     static func setAutoStartStop(enabled: Bool) -> Data {
         Data([0x08, 0x01, 0x07, enabled ? 0x01 : 0x00])
+    }
+
+    // MARK: - ID 0x08 / 0x01 / 0x08 SPI Flash 残留文件查询与清理 (261207+)
+
+    /// 查询 HUD SPI Flash 存储占用及残留文件统计（只读不擦除）
+    static func queryFlashStorage() -> Data {
+        Data([0x08, 0x01, 0x08, 0xFF])
+    }
+
+    /// 安全清理 HUD SPI Flash 中断残留、过期缓存与旧版重复文件（不删除唯一生效资源）
+    static func cleanFlashResidue() -> Data {
+        Data([0x08, 0x01, 0x08, 0x01])
     }
 
     // MARK: - ID 0x37 / 0x3A 固件查询与新版 `.pak` 刷机

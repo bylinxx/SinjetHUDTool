@@ -4,16 +4,12 @@ import UIKit
 struct HUDControlView: View {
     @EnvironmentObject private var store: HUDStore
 
-    @State private var openCaliDraft: Double = 0
-    @State private var closeCaliDraft: Double = 0
-
     var body: some View {
         NavigationView {
             ScrollView {
                 VStack(spacing: HUDDesign.sectionSpacing) {
                     axelaOSDSection
                     hudThemeSection
-                    axelaPanelSection
                     hudTimeSection
                 }
                 .padding(.horizontal, HUDDesign.pageHorizontalPadding)
@@ -25,16 +21,6 @@ struct HUDControlView: View {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     HUDToolbarConnectionPill(state: store.connectionState)
                 }
-            }
-            .onAppear {
-                openCaliDraft = Double(store.axelaCalibration.openCurrent)
-                closeCaliDraft = Double(store.axelaCalibration.closeCurrent)
-            }
-            .onChange(of: store.axelaCalibration.openCurrent) { val in
-                openCaliDraft = Double(val)
-            }
-            .onChange(of: store.axelaCalibration.closeCurrent) { val in
-                closeCaliDraft = Double(val)
             }
         }
         .navigationViewStyle(.stack)
@@ -118,102 +104,6 @@ struct HUDControlView: View {
         }
     }
 
-    // MARK: - 面板开合测试、升降微调与标定读写
-
-    private var axelaPanelSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HUDSectionHeader(title: "翻盖成像板控制与标定")
-
-            HUDCard(spacing: 14) {
-                // 1. 电动开合测试双按键（与 OSD 菜单遥控同尺寸）
-                HStack(spacing: 12) {
-                    panelActionCard(
-                        title: "升起测试",
-                        systemImage: "arrow.up.to.line",
-                        prominent: true
-                    ) {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        store.testAxelaPanelOpen()
-                    }
-
-                    panelActionCard(
-                        title: "收回测试",
-                        systemImage: "arrow.down.to.line",
-                        prominent: false
-                    ) {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        store.testAxelaPanelClose()
-                    }
-                }
-
-                // 2. 仰角微调条
-                HStack(spacing: 12) {
-                    HUDIconBadge(systemImage: "slider.horizontal.3", color: .cyan, size: 34)
-
-                    Text("实时仰角微调")
-                        .font(.subheadline.weight(.semibold))
-
-                    Spacer()
-
-                    HStack(spacing: 8) {
-                        Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            store.pulseAxelaButton(.down, label: "面板下调")
-                        } label: {
-                            Image(systemName: "minus")
-                                .font(.subheadline.weight(.bold))
-                                .frame(width: 36, height: 34)
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(!store.connectionState.isConnected)
-                        .accessibilityLabel("角度下调一步")
-
-                        Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            store.pulseAxelaButton(.up, label: "面板上调")
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.subheadline.weight(.bold))
-                                .frame(width: 36, height: 34)
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(!store.connectionState.isConnected)
-                        .accessibilityLabel("角度上调一步")
-                    }
-                }
-                .padding(12)
-                .background(Color(.tertiarySystemGroupedBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-                // 3. 翻盖升起限位标定
-                calibrationControlCard(
-                    title: "升起限位标定",
-                    systemImage: "angle",
-                    accent: .blue,
-                    draft: $openCaliDraft,
-                    current: store.axelaCalibration.openCurrent,
-                    minVal: store.axelaCalibration.openMin,
-                    maxVal: store.axelaCalibration.openMax,
-                    hasRange: store.axelaCalibration.hasOpenRange,
-                    onApply: { store.sendAxelaOpenCalibration(Int(openCaliDraft)) }
-                )
-
-                // 4. 翻盖收回限位标定
-                calibrationControlCard(
-                    title: "收回限位标定",
-                    systemImage: "rectangle.compress.vertical",
-                    accent: .indigo,
-                    draft: $closeCaliDraft,
-                    current: store.axelaCalibration.closeCurrent,
-                    minVal: store.axelaCalibration.closeMin,
-                    maxVal: store.axelaCalibration.closeMax,
-                    hasRange: store.axelaCalibration.hasCloseRange,
-                    onApply: { store.sendAxelaCloseCalibration(Int(closeCaliDraft)) }
-                )
-            }
-        }
-    }
-
     private func panelActionCard(
         title: String,
         systemImage: String,
@@ -253,135 +143,6 @@ struct HUDControlView: View {
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
-    }
-
-    private func calibrationControlCard(
-        title: String,
-        systemImage: String,
-        accent: Color,
-        draft: Binding<Double>,
-        current: Int,
-        minVal: Int,
-        maxVal: Int,
-        hasRange: Bool,
-        onApply: @escaping () -> Void
-    ) -> some View {
-        let isEditable = store.connectionState.isConnected && hasRange
-        let draftInt = Int(draft.wrappedValue)
-        let isModified = hasRange && draftInt != current
-        let upper = max(minVal + 1, maxVal)
-
-        return VStack(alignment: .leading, spacing: 10) {
-            // 标题 + 当前值徽章
-            HStack(alignment: .center, spacing: 10) {
-                HUDIconBadge(
-                    systemImage: systemImage,
-                    color: isEditable ? accent : .secondary,
-                    size: 32,
-                    iconFont: .subheadline.weight(.semibold)
-                )
-
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-
-                Spacer()
-
-                if hasRange {
-                    Text(draftInt > 0 ? "+\(draftInt)" : "\(draftInt)")
-                        .font(.subheadline.weight(.bold).monospacedDigit())
-                        .foregroundColor(isModified ? accent : .primary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(
-                            Capsule()
-                                .fill(isModified ? accent.opacity(0.14) : Color(.secondarySystemFill))
-                        )
-                } else {
-                    Text(store.connectionState.isConnected ? "待车机上报" : "未连接")
-                        .font(.caption2.weight(.medium))
-                        .foregroundColor(.secondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(Color(.secondarySystemFill)))
-                }
-            }
-
-            // 滑块 + 起止刻度 + 精细加减
-            HStack(spacing: 8) {
-                Button {
-                    draft.wrappedValue = Double(max(minVal, draftInt - 1))
-                } label: {
-                    Image(systemName: "minus.circle.fill")
-                        .font(.title3)
-                        .foregroundColor(isEditable && draftInt > minVal ? accent : Color(.quaternaryLabel))
-                }
-                .buttonStyle(.plain)
-                .disabled(!isEditable || draftInt <= minVal)
-
-                VStack(spacing: 2) {
-                    Slider(
-                        value: draft,
-                        in: Double(minVal)...Double(upper),
-                        step: 1
-                    )
-                    .tint(accent)
-                    .disabled(!isEditable)
-
-                    HStack {
-                        Text("\(minVal)")
-                        Spacer()
-                        Text("车机当前 \(current > 0 ? "+\(current)" : "\(current)")")
-                        Spacer()
-                        Text("+\(maxVal)")
-                    }
-                    .font(.caption2.monospacedDigit())
-                    .foregroundColor(.secondary)
-                }
-
-                Button {
-                    draft.wrappedValue = Double(min(maxVal, draftInt + 1))
-                } label: {
-                    Image(systemName: "plus.circle.fill")
-                        .font(.title3)
-                        .foregroundColor(isEditable && draftInt < maxVal ? accent : Color(.quaternaryLabel))
-                }
-                .buttonStyle(.plain)
-                .disabled(!isEditable || draftInt >= maxVal)
-            }
-
-            // 操作栏
-            HStack(spacing: 10) {
-                if isModified {
-                    Button("还原") {
-                        draft.wrappedValue = Double(current)
-                    }
-                    .font(.caption.weight(.medium))
-                    .foregroundColor(.secondary)
-                    .buttonStyle(.plain)
-                }
-
-                Spacer()
-
-                Button {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    onApply()
-                } label: {
-                    Label(isModified ? "写入新标定" : "写入标定", systemImage: "checkmark.circle.fill")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(isModified ? accent : .secondary)
-                .controlSize(.small)
-                .disabled(!isEditable)
-            }
-        }
-        .padding(12)
-        .background(Color(.tertiarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(isModified ? accent.opacity(0.4) : Color.clear, lineWidth: 1)
-        )
     }
 
     // MARK: - HUD 时钟同步
